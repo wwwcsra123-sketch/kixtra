@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.graphics.drawable.Icon
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import android.content.ComponentName
@@ -133,7 +134,16 @@ class MainActivity : ComponentActivity() {
 
         BackHandler(enabled = true) {
             when {
-                expanded && phoneFullscreen -> requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                expanded && phoneFullscreen -> {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    // Then let rotating the phone work again (like the fullscreen button does).
+                    lifecycleScope.launch {
+                        delay(2500)
+                        if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
+                }
                 expanded -> actions.minimizePlayer()
                 actions.back() -> {}
                 // Leaving the app with something playing: keep it alive (background audio / mini player).
@@ -227,6 +237,7 @@ class MainActivity : ComponentActivity() {
         val slug = parts[0]
         if (slug in setOf("categories", "category", "search", "browse", "following")) return
         val videoId = if (parts.size >= 3 && parts[1] == "videos") parts[2] else null
+        actions.playerExpanded = false // or the channel opens hidden behind the player
         nav.push(Screen.ChannelPage(slug, videoId))
     }
 

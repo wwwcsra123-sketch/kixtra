@@ -94,6 +94,11 @@ class PusherSocket private constructor(private val channelId: Long, private val 
                 retry(webSocket)
             }
 
+            // The server is closing: answer it, or OkHttp never reports onClosed and we don't reconnect.
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry(webSocket)
         })
     }

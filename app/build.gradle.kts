@@ -19,7 +19,8 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.drzenith.kixtra"
+        // Own id: installs next to the original Kixtra instead of clashing with its signature.
+        applicationId = "com.drzenith.kixtra.x8"
         minSdk = 26
         targetSdk = 36
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)

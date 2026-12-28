@@ -46,6 +46,7 @@ import com.drzenith.kixtra.data.FollowedChannel
 import com.drzenith.kixtra.data.Store
 import com.drzenith.kixtra.data.StreamItem
 import com.drzenith.kixtra.net.KickApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -82,7 +83,7 @@ fun HomeScreen(state: Screen.Home, actions: Actions) {
                 }
                 val now = System.currentTimeMillis()
                 val followsAge = now - state.followsLoadedAt
-                if (state.follows.data == null || followsAge > 60_000 || state.follows.data?.size != follows.size) {
+                if (state.follows.data == null || followsAge > 60_000 || state.followsLoadedFor != follows) {
                     // Old enough that the list may be wrong: show that it's updating.
                     if (state.follows.data != null && followsAge > 3 * 60_000) state.followsVisibleRefresh = true
                     refreshFollows(state, follows, actions.store, scope)
@@ -144,6 +145,8 @@ private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store, prev
     list.map { f ->
         async {
             val ch = runCatching { KickApi.channel(f.slug) }.getOrElse {
+                // Couldn't reach Kick: keep what we knew rather than showing it as offline.
+                before[f.slug.lowercase()]?.let { return@async it }
                 Channel(0, f.slug, f.username, f.avatar, null, 0, false, null, null)
             }
             if (ch.live != null) {
@@ -168,7 +171,10 @@ private fun refreshFollows(state: Screen.Home, follows: List<FollowedChannel>, s
         try {
             val channels = fetchFollows(follows, store, state.follows.data)
             state.follows.data = channels
+            state.followsLoadedFor = follows
             state.followsLoadedAt = System.currentTimeMillis()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             state.follows.error = e.message
         } finally {

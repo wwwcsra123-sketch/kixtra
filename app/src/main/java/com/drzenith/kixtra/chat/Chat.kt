@@ -5,6 +5,7 @@ import com.drzenith.kixtra.net.a
 import com.drzenith.kixtra.net.o
 import com.drzenith.kixtra.net.objects
 import com.drzenith.kixtra.net.s
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -230,6 +231,7 @@ class ReplayChat(
     private suspend fun fetchAt(offsetMs: Long): Boolean {
         val time = formatter.format(start.plusMillis(offsetMs))
         val list = runCatching { KickApi.chatHistory(channelId, time) }.getOrElse {
+            if (it is CancellationException) throw it // seeking away, not a problem to report
             status.value = "Chat replay unavailable"
             return false
         }

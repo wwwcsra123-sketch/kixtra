@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.drzenith.kixtra.App
@@ -21,6 +24,8 @@ object WebFetcher {
     private const val TAG = "KixtraWeb"
     private var webView: WebView? = null
     private var ready = CompletableDeferred<Unit>()
+    /** kick.com itself didn't load (e.g. offline): requests can't work until it's loaded again. */
+    private var failed = false
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Pair<Int, String>>>()
 
     class Bridge {
@@ -31,8 +36,8 @@ object WebFetcher {
     }
 
     private fun create(): WebView {
-        val deferred = CompletableDeferred<Unit>()
-        ready = deferred
+        ready = CompletableDeferred()
+        failed = false
         CookieManager.getInstance().setAcceptCookie(true)
         val wv = WebView(App.instance)
         wv.settings.javaScriptEnabled = true
@@ -48,9 +53,20 @@ object WebFetcher {
                     if (!t.contains("Just a moment", ignoreCase = true) &&
                         !t.contains("Attention Required", ignoreCase = true)
                     ) {
-                        deferred.complete(Unit)
+                        ready.complete(Unit)
                     }
                 }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) failed = true
+            }
+
+            // Android can kill the page's process to free memory; unhandled, that takes the app with it.
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (webView === view) webView = null
+                view.destroy()
+                return true
             }
         }
         wv.loadUrl("https://kick.com/")
@@ -59,7 +75,13 @@ object WebFetcher {
 
     private suspend fun ensureReady(): WebView {
         val wv = withContext(Dispatchers.Main) {
-            webView ?: create().also { webView = it }
+            val existing = webView
+            if (existing != null && failed) {
+                failed = false
+                ready = CompletableDeferred()
+                existing.loadUrl("https://kick.com/")
+            }
+            existing ?: create().also { webView = it }
         }
         if (withTimeoutOrNull(30_000) { ready.await() } == null) {
             Log.w(TAG, "kick.com did not finish loading in time; trying anyway")

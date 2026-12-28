@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.drzenith.kixtra.data.Channel
 import com.drzenith.kixtra.data.StreamItem
 import com.drzenith.kixtra.net.KickApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -48,6 +49,8 @@ private fun loadChannel(state: Screen.ChannelPage, scope: CoroutineScope) {
         // Videos are listed by channel id, so the channel comes first.
         val ch = try {
             KickApi.channel(state.slug).also { state.channel.data = it }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             state.channel.error = e.message ?: "Couldn't load channel"
             state.videos.loading = false
@@ -58,6 +61,8 @@ private fun loadChannel(state: Screen.ChannelPage, scope: CoroutineScope) {
         if (ch == null) return@launch
         try {
             state.videos.data = KickApi.videos(ch.id)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             state.videos.error = e.message ?: "Couldn't load videos"
         } finally {
@@ -76,7 +81,10 @@ private fun loadClips(state: Screen.ChannelPage, ch: Channel, scope: CoroutineSc
 fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
     val scope = rememberCoroutineScope()
     val follows by actions.store.follows.collectAsState()
-    LaunchedEffect(Unit) { if (state.channel.data == null) loadChannel(state, scope) }
+    // Also when the videos were cut off by leaving the screen.
+    LaunchedEffect(Unit) {
+        if (state.channel.data == null || (state.videos.data == null && state.videos.error == null)) loadChannel(state, scope)
+    }
 
     val ch = state.channel.data
     val videos = state.videos.data

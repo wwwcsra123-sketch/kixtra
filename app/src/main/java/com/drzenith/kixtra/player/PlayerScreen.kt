@@ -133,7 +133,7 @@ fun isWideWindow(cfg: Configuration): Boolean = cfg.screenWidthDp >= 840 && cfg.
 /** Width of the floating mini player (16:9). */
 val MINI_WIDTH = 200.dp
 
-private val SPEEDS = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 3.5f, 4f)
+private val SPEEDS = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 3.5f, 4f, 5f, 6f, 8f)
 
 fun speedLabel(s: Float): String = if (s % 1f == 0f) "${s.toInt()}x" else "${s}x"
 
@@ -271,7 +271,10 @@ fun PlayerScreen(actions: Actions) {
             a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             scope.launch {
                 delay(2500)
-                a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                // Unless you went back to fullscreen meanwhile.
+                if (a.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                    a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
             }
         }
     }

@@ -477,7 +477,7 @@ fun <T> PagedFooter(paged: Paged<T>, emptyText: String, load: () -> Unit) {
         paged.error != null -> ErrorBox(paged.error ?: "") { load() }
         paged.loading -> LoadingBox()
         paged.end && paged.items.isEmpty() -> EmptyBox(emptyText)
-        !paged.end -> LaunchedEffect(paged.items.size) { load() }
+        !paged.end -> LaunchedEffect(paged.items.size, paged.refreshing) { load() }
     }
 }
 

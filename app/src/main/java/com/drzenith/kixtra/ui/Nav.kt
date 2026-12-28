@@ -11,6 +11,7 @@ import com.drzenith.kixtra.App
 import com.drzenith.kixtra.data.Category
 import com.drzenith.kixtra.data.Channel
 import com.drzenith.kixtra.data.Clip
+import com.drzenith.kixtra.data.FollowedChannel
 import com.drzenith.kixtra.data.Page
 import com.drzenith.kixtra.data.SearchResults
 import com.drzenith.kixtra.data.StreamItem
@@ -41,6 +42,7 @@ class Paged<T>(private val keyOf: (T) -> String) {
         cursor = null
         end = false
         loading = false
+        refreshing = false // a running refresh is for the old filters; don't let it block loading
         error = null
     }
 
@@ -72,7 +74,7 @@ class Paged<T>(private val keyOf: (T) -> String) {
             } catch (e: Exception) {
                 if (gen == generation && items.isEmpty()) error = e.message ?: "Couldn't load"
             } finally {
-                refreshing = false
+                if (gen == generation) refreshing = false
             }
         }
     }
@@ -89,7 +91,8 @@ class Paged<T>(private val keyOf: (T) -> String) {
                 if (gen != generation) return@launch
                 if (first) loadedAt = System.currentTimeMillis()
                 val known = items.map(keyOf).toHashSet()
-                items.addAll(page.items.filter { keyOf(it) !in known })
+                // Also drops repeats within the page: duplicate keys crash the lists.
+                items.addAll(page.items.filter { known.add(keyOf(it)) })
                 cursor = page.next
                 if (page.next == null || page.items.isEmpty()) end = true
             } catch (e: CancellationException) {
@@ -124,6 +127,8 @@ sealed class Screen {
         var tab by mutableIntStateOf(0)
         val follows = Loadable<List<Channel>>()
         var followsLoadedAt = 0L
+        /** The follows that [follows] was loaded for. */
+        var followsLoadedFor: List<FollowedChannel>? = null
         /** Show the refresh spinner for this follows refresh (data was stale, e.g. after returning). */
         var followsVisibleRefresh by mutableStateOf(false)
         val streams = streamPaged()

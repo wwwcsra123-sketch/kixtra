@@ -41,6 +41,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -104,7 +105,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         // If a decoder fails to start, try the next one the device has.
         DefaultRenderersFactory(context).setEnableDecoderFallback(true),
     )
-        // Time-based buffer (not capped by bytes) so high bitrates at 2-4x keep enough runway; 60s max keeps memory sane.
+        // Time-based buffer (not capped by bytes) so high bitrates at 2-8x keep enough runway; 60s max keeps memory sane.
         .setLoadControl(
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(30_000, 60_000, 2_000, 3_000)
@@ -544,7 +545,10 @@ class PlayerController(private val context: Context, private val store: Store) {
                     trackEndLag(p)
                     val remaining = player.duration - player.currentPosition
                     val edge = liveEdgeOffsetMs()
-                    if (player.playbackParameters.speed > 1f && remaining <= edge) {
+                    // Above 4x, one check (plus the sped-up audio already queued) covers seconds of
+                    // video: slow down that much earlier, so it doesn't overshoot into the end.
+                    val early = ((player.playbackParameters.speed - 4f) * 750).toLong().coerceAtLeast(0)
+                    if (player.playbackParameters.speed > 1f && remaining <= edge + early) {
                         // Caught up at >1x: back to 1x, and you're live.
                         autoSpeed = true
                         player.setPlaybackSpeed(1f)
@@ -585,6 +589,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         resolveJob = scope.launch {
             try {
                 val ch = KickApi.channel(slug)
+                ensureActive() // KickApi can swallow a cancellation; don't replace what was opened since
                 if (ch.live == null) {
                     error.value = "${ch.username} is offline"
                     loading.value = false
@@ -594,6 +599,7 @@ class PlayerController(private val context: Context, private val store: Store) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                ensureActive()
                 error.value = e.message ?: "Couldn't load channel"
                 loading.value = false
             }
@@ -624,7 +630,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** Jump to the newest part of a live VOD (no reload). */
     fun goLive() {
         val p = current.value as? Playable.Vod ?: return
-        if (!p.growing) return
+        if (!p.growing || player.duration <= 0) return
         player.seekTo((player.duration - liveEdgeOffsetMs()).coerceAtLeast(0))
         atLive.value = true
         if (player.playbackParameters.speed > 1f) {
@@ -643,8 +649,13 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 
     fun play(p: Playable, startAtMs: Long? = null) {
+        saveProgress() // before atLive is cleared: it remembers whether you were live
         atLive.value = false
-        saveProgress()
+        resolveJob?.cancel()
+        endJob?.cancel()
+        // Unload the old video now: until the new one is in, its position isn't the new one's.
+        player.stop()
+        player.clearMediaItems()
         current.value = p
         syncChat()
         error.value = null
@@ -667,6 +678,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         resolveJob = scope.launch {
             try {
                 val src = KickApi.clipSource(clip)
+                ensureActive()
                 if (src == null) {
                     error.value = "Couldn't find the VOD this clip is from (it may have been deleted)"
                     loading.value = false
@@ -676,13 +688,15 @@ class PlayerController(private val context: Context, private val store: Store) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                ensureActive()
                 error.value = e.message ?: "Couldn't load the VOD"
                 loading.value = false
             }
         }
     }
 
-    private fun load(p: Playable, startPositionMs: Long?) {
+    /** [speed] overrides the remembered VOD speed. */
+    private fun load(p: Playable, startPositionMs: Long?, speed: Float = store.vodSpeed) {
         loadJob?.cancel()
         refreshJob?.cancel()
         loading.value = true
@@ -697,6 +711,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                 // the plain live stream instead.
                 if (p is Playable.Vod && p.growing && p.startAtLive) {
                     link = runCatching { KickApi.videoUrl(p.channel.id, p.video.id) }.getOrNull()
+                    ensureActive()
                     if (link == null && p.channel.live?.playbackUrl != null) {
                         p = Playable.Live(p.channel)
                         current.value = p
@@ -721,6 +736,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                         metaTitle = p.clip.title
                     }
                 }
+                ensureActive()
                 lastRefreshAt = System.currentTimeMillis()
                 currentIsHls = p !is Playable.ClipItem || url.contains(".m3u8")
                 val meta = MediaMetadata.Builder()
@@ -739,7 +755,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                     val item = builder.build()
                     source(item)?.let { player.setMediaSource(it, startPositionMs ?: 0L) }
                         ?: player.setMediaItem(item, startPositionMs ?: 0L)
-                    player.setPlaybackSpeed(store.vodSpeed)
+                    player.setPlaybackSpeed(speed)
                 } else if (p is Playable.Vod) {
                     // A growing VOD is a "live" playlist to ExoPlayer. Stop it from nudging the
                     // speed towards the live edge; the user's speed always wins.
@@ -761,7 +777,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                         }
                     } else {
                         player.setMediaSource(src, startPositionMs ?: resumePosition(p))
-                        player.setPlaybackSpeed(store.vodSpeed)
+                        player.setPlaybackSpeed(speed)
                     }
                 } else {
                     player.setMediaSource(hlsFactory.createMediaSource(builder.build()))
@@ -775,12 +791,13 @@ class PlayerController(private val context: Context, private val store: Store) {
                     thumbsUrl = url
                     startThumbs(url)
                 }
+                loading.value = false
             } catch (e: CancellationException) {
-                throw e
+                throw e // whoever cancelled this owns the loading state now
             } catch (e: Exception) {
+                ensureActive()
                 Log.w(tag, "load failed", e)
                 error.value = e.message ?: "Couldn't load stream"
-            } finally {
                 loading.value = false
             }
         }
@@ -809,10 +826,14 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** Re-resolves the playlist URL and continues where we were (e.g. an expired signed URL). */
     fun reload(keepPosition: Boolean) {
         val p = current.value ?: return
-        val pos = if (keepPosition && p is Playable.Vod) player.currentPosition else null
         error.value = null
         ended.value = null
-        load(p, pos)
+        if (player.mediaItemCount == 0) {
+            load(p, null) // never got loaded: start it the normal way
+        } else {
+            val pos = if (keepPosition && p !is Playable.Live) player.currentPosition else null
+            load(p, pos, player.playbackParameters.speed)
+        }
     }
 
     private fun onEnded() {
