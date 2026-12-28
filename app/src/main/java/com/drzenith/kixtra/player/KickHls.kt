@@ -24,8 +24,8 @@ import java.io.InputStream
 /** Part of the connection a quality may use (Media3's default), so there's room for dips. */
 private const val BANDWIDTH_FRACTION = 0.7f
 
-/** Marks video downloaded while only the sound was used. */
-private const val REASON_SOUND_ONLY = C.SELECTION_REASON_CUSTOM_BASE
+/** Marks video downloaded in less quality because nobody was looking at it full size. */
+private const val REASON_REDUCED = C.SELECTION_REASON_CUSTOM_BASE
 
 /**
  * The smallest quality that still has the stream's full sound, or -1. Kick only re-encodes the
@@ -35,17 +35,35 @@ private fun soundQuality(formats: List<Format>): Int =
     formats.indices.filter { minOf(formats[it].width, formats[it].height) >= 480 }
         .minByOrNull { formats[it].bitrate } ?: -1
 
+/** The best quality the floating window can show (720p), or -1. */
+private fun floatingQuality(formats: List<Format>): Int =
+    formats.indices.filter { minOf(formats[it].width, formats[it].height) in 480..720 }
+        .maxByOrNull { formats[it].bitrate } ?: -1
+
+/**
+ * How far ahead a quality increase starts. Kick's segments are ~10s: asking for a full 10s (the
+ * default) kept the first ~20s of a video at the starting quality; 8s still covers the longest a
+ * good pick can take.
+ */
+private const val INCREASE_AHEAD_MS = 8_000L
+
 /**
  * Decides which quality is downloaded next: Media3's adaptive choice (or the quality you picked),
- * plus two things it doesn't know:
+ * plus three things it doesn't know:
  *  * Kick's sound comes inside the video, so with the picture off it would go on downloading
  *    1080p (~4 GB an hour) just to listen. 480p has the same sound for a sixth of that.
+ *  * In the floating window more than 720p can't be seen. From 2x on, 480p (30 frames a second)
+ *    already moves as smoothly as the screen shows it, for a ninth of the work of 1080p60, which
+ *    the phone needs for the app you're using meanwhile.
  *  * At high speeds, "Auto" must stay within what the phone can decode: 1080p60 at 8x is 480
  *    frames a second.
  */
 internal class QualityPicker(private val meter: BandwidthMeter) : ExoTrackSelection.Factory {
     /** Only the sound is used: "Audio only", or playing in the background. */
     @Volatile var soundOnly = false
+
+    /** Playing in the floating window (picture-in-picture). */
+    @Volatile var floating = false
     @Volatile var speed = 1f
 
     /** The fixed quality (height) the next video will start with; 0 = Auto. */
@@ -101,13 +119,12 @@ internal class QualityPicker(private val meter: BandwidthMeter) : ExoTrackSelect
 
     private inner class Selection(d: ExoTrackSelection.Definition) : AdaptiveTrackSelection(
         d.group,
-        // The sound-only quality has to be available even if one quality is picked.
-        (d.tracks.toList() + soundQuality(List(d.group.length, d.group::getFormat))).filter { it >= 0 }.distinct().toIntArray(),
+        // The qualities for just the sound and the floating window have to be there even if one is picked.
+        List(d.group.length, d.group::getFormat).let { all -> d.tracks.toList() + soundQuality(all) + floatingQuality(all) }
+            .filter { it >= 0 }.distinct().toIntArray(),
         d.type,
         meter,
-        // Kick's segments are ~10s. Asking for a full 10s ahead (the default) kept the first ~20s
-        // of a video at the starting quality; 8s still covers the longest a good pick can take.
-        8_000,
+        INCREASE_AHEAD_MS,
         DEFAULT_MAX_DURATION_FOR_QUALITY_DECREASE_MS.toLong(),
         DEFAULT_MIN_DURATION_TO_RETAIN_AFTER_DISCARD_MS.toLong(),
         DEFAULT_MAX_WIDTH_TO_DISCARD,
@@ -121,9 +138,11 @@ internal class QualityPicker(private val meter: BandwidthMeter) : ExoTrackSelect
         private val formats = List(length()) { getFormat(it) }
         private val picked: Int? = d.tracks.singleOrNull()?.let(::indexOf)
         private val soundIndex = soundQuality(formats)
+        private val floatingIndex = floatingQuality(formats)
 
         // Settled once per download decision, so every question about it gets the same answer.
         private var sound = false
+        private var small = false
         private var best = 0
 
         override fun updateSelectedTrack(
@@ -135,37 +154,44 @@ internal class QualityPicker(private val meter: BandwidthMeter) : ExoTrackSelect
         ) {
             super.updateSelectedTrack(playbackPositionUs, bufferedDurationUs, availableDurationUs, queue, mediaChunkIterators)
             sound = soundOnly && soundIndex >= 0
+            small = floating && floatingIndex >= 0 && !sound
             best = when {
-                sound -> soundIndex
+                sound || (small && speed >= 2f) -> soundIndex
+                small -> floatingIndex
                 // Never below 480p for this: every phone keeps up with that.
                 else -> formats.indices.firstOrNull { it == soundIndex || canDecode(formats[it]) } ?: 0
             }
         }
 
-        override fun getSelectedIndex(): Int =
-            if (picked != null && !sound) picked else maxOf(best, super.getSelectedIndex())
+        override fun getSelectedIndex(): Int = when {
+            picked == null || sound -> maxOf(best, super.getSelectedIndex())
+            small -> maxOf(best, picked)
+            else -> picked
+        }
 
         override fun getSelectionReason(): Int {
             val reason = super.getSelectionReason()
-            return if (sound) REASON_SOUND_ONLY else if (reason == REASON_SOUND_ONLY) C.SELECTION_REASON_ADAPTIVE else reason
+            return if (sound || small) REASON_REDUCED else if (reason == REASON_REDUCED) C.SELECTION_REASON_ADAPTIVE else reason
         }
 
         /** How much of the downloaded video to keep; the rest is downloaded again in better quality. */
         override fun evaluateQueueSize(playbackPositionUs: Long, queue: List<MediaChunk>): Int {
-            if (soundOnly) return queue.size
-            // The picture is back: replace the 480p left from listening, except the next few seconds.
+            if (soundOnly || floating) return queue.size
+            // Back to full size: replace what was downloaded in less, except the next few seconds
+            // (enough of them for [super] to agree to a better quality).
+            val keepUs = maxOf(INCREASE_AHEAD_MS + 1_000f, 4_000 * speed) * 1_000
             val i = queue.indexOfFirst {
-                it.trackSelectionReason == REASON_SOUND_ONLY && it.startTimeUs - playbackPositionUs > 4_000_000 * speed
+                it.trackSelectionReason == REASON_REDUCED && it.startTimeUs - playbackPositionUs > keepUs
             }
-            if (i >= 0 && canBeat480()) return i
+            if (i >= 0 && canBeat(indexOf(queue[i].trackFormat))) return i
             return if (picked != null || best > 0) queue.size else super.evaluateQueueSize(playbackPositionUs, queue)
         }
 
-        private fun canBeat480(): Boolean = when {
-            picked != null -> picked < soundIndex
-            else -> soundIndex > 0 &&
-                formats[soundIndex - 1].bitrate <= meter.bitrateEstimate * BANDWIDTH_FRACTION / speed &&
-                canDecode(formats[soundIndex - 1])
+        private fun canBeat(index: Int): Boolean = when {
+            picked != null -> picked < index
+            else -> index > 0 &&
+                formats[index - 1].bitrate <= meter.bitrateEstimate * BANDWIDTH_FRACTION / speed &&
+                canDecode(formats[index - 1])
         }
 
         // Two selections of the same tracks with a different quality picked aren't the same.

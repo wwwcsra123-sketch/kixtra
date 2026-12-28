@@ -15,7 +15,6 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -105,7 +104,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     val player: ExoPlayer = ExoPlayer.Builder(
         context,
         // If a decoder fails to start, try the next one the device has.
-        DefaultRenderersFactory(context).setEnableDecoderFallback(true),
+        KickRenderers(context).setEnableDecoderFallback(true),
     )
         .setBandwidthMeter(bandwidth)
         .setTrackSelector(DefaultTrackSelector(context, picker))
@@ -231,9 +230,16 @@ class PlayerController(private val context: Context, private val store: Store) {
     val chat = MutableStateFlow<ChatSource?>(null)
     private var chatKey: Playable? = null
 
+    /** Nobody sees chat in the background or next to the floating window: it reloads on return. */
+    private var chatHidden = false
+        set(hidden) {
+            field = hidden
+            syncChat()
+        }
+
     fun syncChat() {
         val p = current.value
-        val want = if (store.chatEnabled && p != null && p.channel.id != 0L && p !is Playable.ClipItem) p else null
+        val want = if (store.chatEnabled && !chatHidden && p != null && p.channel.id != 0L && p !is Playable.ClipItem) p else null
         if (want == chatKey && (want == null || chat.value != null)) return
         chat.value?.stop()
         chatKey = want
@@ -983,10 +989,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** App went to the background (not PiP): keep audio going without downloading video, or pause. */
     fun onBackground() {
         saveProgress()
-        // Nobody sees chat in the background: drop it (it reloads on return).
-        chat.value?.stop()
-        chat.value = null
-        chatKey = null
+        chatHidden = true
         if (current.value == null) return
         if (store.backgroundAudio && player.playWhenReady) {
             inBackground = true
@@ -997,12 +1000,38 @@ class PlayerController(private val context: Context, private val store: Store) {
         }
     }
 
+    private var floatJob: Job? = null
+
+    /** The floating window (picture-in-picture) opened or closed. */
+    fun onFloating(floating: Boolean) {
+        picker.floating = floating
+        // Don't ask the screen for the video's frame rate: another app is using it.
+        player.videoChangeFrameRateStrategy =
+            if (floating) C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF else C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        floatJob?.cancel()
+        if (floating) {
+            floatJob = scope.launch {
+                delay(10_000) // not for a quick look at something else
+                chatHidden = true
+            }
+        } else if (!inBackground) {
+            chatHidden = false
+        }
+    }
+
+    /** The screen went off with the floating window open: go on with just the sound. */
+    fun onFloatingHidden() {
+        if (current.value == null) return
+        inBackground = true
+        applyVideoDisabled()
+    }
+
     fun onForeground() {
         if (inBackground) {
             inBackground = false
             applyVideoDisabled()
         }
-        syncChat()
+        if (!picker.floating) chatHidden = false
     }
 
     // ---------- Seek bar ----------

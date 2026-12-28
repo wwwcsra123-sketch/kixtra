@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
 
         addOnPictureInPictureModeChangedListener(Consumer { info ->
             inPip.value = info.isInPictureInPictureMode
+            app.playerController.onFloating(info.isInPictureInPictureMode)
             // PiP window closed by the user (activity no longer visible): keep listening in the
             // background if that's on, otherwise stop.
             if (!info.isInPictureInPictureMode && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -270,7 +271,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!isInPictureInPictureMode) app.playerController.onBackground()
+        if (isInPictureInPictureMode) app.playerController.onFloatingHidden() else app.playerController.onBackground()
     }
 
     // ---------- Picture-in-picture buttons ----------
