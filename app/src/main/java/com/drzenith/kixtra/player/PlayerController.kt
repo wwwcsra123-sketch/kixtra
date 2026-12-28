@@ -20,20 +20,13 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
-import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
-import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
-import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
-import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
 import androidx.media3.exoplayer.upstream.DefaultAllocator
-import androidx.media3.exoplayer.upstream.ParsingLoadable
-import android.graphics.Bitmap
 import com.drzenith.kixtra.net.Http
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.Request
 import com.drzenith.kixtra.data.Channel
 import com.drzenith.kixtra.data.Clip
 import com.drzenith.kixtra.data.Store
@@ -42,7 +35,6 @@ import com.drzenith.kixtra.data.liveVideo
 import com.drzenith.kixtra.net.KickApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -50,7 +42,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 import com.drzenith.kixtra.chat.ChatSource
 import com.drzenith.kixtra.chat.LiveChat
 import com.drzenith.kixtra.chat.ReplayChat
@@ -88,10 +79,8 @@ sealed class Playable {
 
 data class Quality(val label: String, val height: Int, val fps: Int, val group: TrackGroup, val index: Int)
 
-/** Kick's recordings get a thumbnail once a minute (checked across many VODs, Dec 2026). */
-private const val THUMB_INTERVAL_MS = 60_000L
-private const val SHEET_COLS = 5
-private const val SHEET_TILES = 250
+/** Half of Kick's longest segment (12.5s): how far the nearest segment start can be. */
+private const val SEGMENT_REACH_MS = 6_500L
 
 /** Default live delay behind real time: past the worst lag measured across 16 streams (34-46s, Dec 2026). */
 private const val LIVE_DELAY_MS = 50_000L
@@ -110,11 +99,16 @@ class PlayerController(private val context: Context, private val store: Store) {
         context, OkHttpDataSource.Factory(Http.mediaClient).setUserAgent(Http.BROWSER_UA),
     )
 
+    private val bandwidth = DefaultBandwidthMeter.getSingletonInstance(context)
+    private val picker = QualityPicker(bandwidth)
+
     val player: ExoPlayer = ExoPlayer.Builder(
         context,
         // If a decoder fails to start, try the next one the device has.
         DefaultRenderersFactory(context).setEnableDecoderFallback(true),
     )
+        .setBandwidthMeter(bandwidth)
+        .setTrackSelector(DefaultTrackSelector(context, picker))
         .setLoadControl(BufferControl())
         .setMediaSourceFactory(DefaultMediaSourceFactory(dataSources))
         // Keeps the CPU and Wi-Fi awake while playing with the screen off.
@@ -140,7 +134,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     private var permanentLink = false
 
     private val hlsFactory = HlsMediaSource.Factory(dataSources)
-        .setPlaylistParserFactory(GrowingPlaylistParserFactory { stripEndList })
+        .setPlaylistParserFactory(KickPlaylistParserFactory(picker) { stripEndList })
 
     private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
 
@@ -294,9 +288,10 @@ class PlayerController(private val context: Context, private val store: Store) {
                         player.seekTo((player.duration - edge).coerceAtLeast(0))
                         atLive.value = true
                     }
-                    newPosition.positionMs < oldPosition.positionMs -> atLive.value = false
-                    // Skipped forward to (about) as close as live gets.
+                    // (About) as close as live gets. Checked before the direction: the snap above also
+                    // comes through here, as a small step back.
                     behindLiveMs(newPosition.positionMs) <= 3_000 -> atLive.value = true
+                    newPosition.positionMs < oldPosition.positionMs -> atLive.value = false
                 }
             }
 
@@ -311,6 +306,7 @@ class PlayerController(private val context: Context, private val store: Store) {
 
             override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
                 speed.value = playbackParameters.speed
+                picker.speed = playbackParameters.speed
                 if (autoSpeed) {
                     autoSpeed = false
                     return
@@ -590,7 +586,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                         player.setPlaybackSpeed(1f)
                         atLive.value = true
                         notice.value = "Caught up to live, playing at 1x"
-                    } else if (atLive.value && behindLiveMs(player.currentPosition) > 15_000) {
+                    } else if (atLive.value && behindLiveMs(player.currentPosition) > 25_000) {
                         // Fell well behind (e.g. a long buffer): no longer live.
                         atLive.value = false
                     }
@@ -643,7 +639,6 @@ class PlayerController(private val context: Context, private val store: Store) {
         }
     }
 
-    /** [startAtMs] overrides the saved resume position (VODs only). */
     /**
      * Watch a live channel. By default this plays the stream's VOD at the live point, so you can
      * rewind anywhere; "Go live" jumps back. Settings can switch to the plain (lower latency)
@@ -685,6 +680,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         syncChat()
     }
 
+    /** [startAtMs] overrides the saved resume position (VODs only). */
     fun play(p: Playable, startAtMs: Long? = null) {
         saveProgress() // before atLive is cleared: it remembers whether you were live
         atLive.value = false
@@ -693,6 +689,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         // Unload the old video now: until the new one is in, its position isn't the new one's.
         player.stop()
         player.clearMediaItems()
+        clearThumbs()
         current.value = p
         syncChat()
         error.value = null
@@ -802,17 +799,19 @@ class PlayerController(private val context: Context, private val store: Store) {
                         MediaItem.LiveConfiguration.Builder()
                             .setMinPlaybackSpeed(1f)
                             .setMaxPlaybackSpeed(1f)
+                            // Where it starts if no position is given: the segment at the live point.
+                            .setTargetOffsetMs(LIVE_DELAY_MS)
                             .build()
                     )
                     val src = hlsFactory.createMediaSource(builder.build())
                     if (p.startAtLive && startPositionMs == null) {
-                        // The player's default start (~3 segments from the end) can be too close to
-                        // the end; once the playlist is loaded, move to the live point.
                         player.setMediaSource(src)
                         player.setPlaybackSpeed(1f)
                         val target = p
                         scope.launch {
-                            if (awaitDuration() > 0 && current.value == target) goLive()
+                            if (awaitDuration() <= 0 || current.value != target) return@launch
+                            // Normally it's already there (moving would download another segment).
+                            if (behindLiveMs(player.currentPosition) in -1_000..15_000) atLive.value = true else goLive()
                         }
                     } else {
                         player.setMediaSource(src, startPositionMs ?: resumePosition(p))
@@ -823,13 +822,10 @@ class PlayerController(private val context: Context, private val store: Store) {
                     player.setPlaybackSpeed(1f)
                 }
                 applyVideoDisabled()
+                applyStartQuality()
                 player.prepare()
                 player.play()
-                if (p.seekable && thumbsUrl != url) {
-                    clearThumbs()
-                    thumbsUrl = url
-                    startThumbs(url)
-                }
+                if (p.seekable && thumbsUrl != url) startThumbs(url, growing = p is Playable.Vod && p.growing)
                 loading.value = false
             } catch (e: CancellationException) {
                 throw e // whoever cancelled this owns the loading state now
@@ -920,6 +916,19 @@ class PlayerController(private val context: Context, private val store: Store) {
         }
     }
 
+    /**
+     * Your saved quality, before the video's own list of qualities is known (then [applyPreferred]
+     * picks the exact one). Otherwise the player would start downloading whatever Auto chose.
+     */
+    private fun applyStartQuality() {
+        val height = store.preferredQuality.coerceAtLeast(0)
+        picker.startHeight = height
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setMaxVideoSize(Int.MAX_VALUE, if (height > 0) height else Int.MAX_VALUE)
+            .setForceHighestSupportedBitrate(height > 0)
+            .build()
+    }
+
     private fun applyPreferred(list: List<Quality>) {
         when (val pref = store.preferredQuality) {
             0 -> selectAuto(persist = false)
@@ -946,6 +955,8 @@ class PlayerController(private val context: Context, private val store: Store) {
         audioOnly = false
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+            .setForceHighestSupportedBitrate(false)
             .build()
         applyVideoDisabled()
         selectedQuality.value = "Auto"
@@ -961,6 +972,7 @@ class PlayerController(private val context: Context, private val store: Store) {
 
     private fun applyVideoDisabled() {
         val disable = audioOnly || inBackground
+        picker.soundOnly = disable
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disable)
             .build()
@@ -993,79 +1005,42 @@ class PlayerController(private val context: Context, private val store: Store) {
         syncChat()
     }
 
-    // ---------- Scrub preview ----------
-    // Kick's recordings (Amazon IVS) come with a thumbnail every minute under …/media/thumbnails/:
-    //  * Finished VODs: sprite sheets (thumbnail-sheet-<n>.webp), the ones kick.com's player uses.
-    //    Each holds 250 small tiles (~800 KB per 4 hours), so they're all downloaded up front and
-    //    scrubbing never waits on the network.
-    //  * Live (no sheets yet): one full 1080p JPEG per minute (thumb<n>.jpg, ~175 KB). Loaded on
-    //    demand while scrubbing; an evenly spaced set is preloaded on Wi-Fi only.
-    // Anything else (a signed playlist) gets no preview image, just the time.
+    // ---------- Seek bar ----------
 
     /**
-     * Kick's thumbnail sheets for a finished VOD: 5 columns x 50 rows of 16:9 tiles. Sheets are
-     * kept compressed and decoded on demand, at most two at a time (~9 MB each).
+     * A seek from letting go of the seek bar, where a pixel is worth [msPerPx]. On a long video a
+     * finger can't aim to within several seconds, so start at the nearest segment instead: its
+     * first picture can be shown as soon as it arrives. An exact spot needs the segment downloaded
+     * up to there first (~5 MB on average at 1080p).
      */
-    inner class ThumbSheets(private val files: List<ByteArray>, private val durationMs: Long) {
-        private val decoded = LinkedHashMap<Int, Bitmap>()
-        private val decoding = HashSet<Int>()
-
-        /** The sheet and tile rectangle for a position, or null while its sheet decodes. */
-        fun tileFor(positionMs: Long): Pair<Bitmap, android.graphics.Rect>? {
-            val last = (durationMs / THUMB_INTERVAL_MS - 1).coerceAtLeast(0)
-            val i = (positionMs / THUMB_INTERVAL_MS).coerceIn(0, last).toInt()
-                .coerceAtMost(files.size * SHEET_TILES - 1)
-            val sheet = i / SHEET_TILES
-            val bmp = decoded[sheet] ?: run { decode(sheet); return null }
-            val w = bmp.width / SHEET_COLS
-            val h = (w * 9f / 16f).toInt()
-            val x = (i % SHEET_TILES % SHEET_COLS) * w
-            val y = (i % SHEET_TILES / SHEET_COLS) * h
-            if (y + h > bmp.height) return null
-            return bmp to android.graphics.Rect(x, y, x + w, y + h)
+    fun seekFromBar(positionMs: Long, msPerPx: Float) {
+        val p = current.value
+        val nearLive = p is Playable.Vod && p.growing && behindLiveMs(positionMs) < 2 * SEGMENT_REACH_MS
+        if (msPerPx * 4 < SEGMENT_REACH_MS || nearLive || p !is Playable.Vod) {
+            player.seekTo(positionMs)
+            return
         }
-
-        private fun decode(sheet: Int) {
-            if (!decoding.add(sheet)) return
-            scope.launch {
-                val bmp = withContext(Dispatchers.Default) {
-                    val opts = android.graphics.BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
-                    runCatching { android.graphics.BitmapFactory.decodeByteArray(files[sheet], 0, files[sheet].size, opts) }.getOrNull()
-                }
-                decoding.remove(sheet)
-                if (bmp == null || thumbSheets.value !== this@ThumbSheets) return@launch
-                while (decoded.size >= 2) decoded.remove(decoded.keys.first())
-                decoded[sheet] = bmp
-                thumbVersion.value++
-            }
-        }
+        player.setSeekParameters(SeekParameters(SEGMENT_REACH_MS * 1000, SEGMENT_REACH_MS * 1000))
+        player.seekTo(positionMs)
+        player.setSeekParameters(SeekParameters.EXACT) // the 10s buttons and the rest stay exact
     }
 
-    /** Live thumbnails: thumb<i>.jpg once a minute; [step] = spacing of the ones used. */
-    class ThumbTrack(private val base: String, private val query: String, val step: Int) {
-        fun url(index: Int): String = base + index + ".jpg" + (if (query.isEmpty()) "" else "?$query")
-
-        fun indexFor(positionMs: Long, durationMs: Long): Int {
-            val last = (durationMs / THUMB_INTERVAL_MS - 1).coerceAtLeast(0).toInt()
-            val raw = (positionMs / THUMB_INTERVAL_MS).toInt().coerceIn(0, last)
-            return (raw / step) * step
-        }
-    }
-
-    val thumbSheets = MutableStateFlow<ThumbSheets?>(null)
-
-    /** Bumped when a sheet finishes decoding, so the preview recomposes. */
-    val thumbVersion = MutableStateFlow(0)
+    /** Preview pictures for the seek bar (null = none for this video). */
+    val thumbs = MutableStateFlow<ScrubThumbs?>(null)
     private var thumbsUrl: String? = null
-    val thumbTrack = MutableStateFlow<ThumbTrack?>(null)
-    private var thumbJob: Job? = null
 
-    private suspend fun fetchBytes(url: String, head: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", Http.BROWSER_UA)
-                .apply { if (head) head() }.build()
-            Http.client.newCall(req).execute().use { if (it.isSuccessful) it.body.bytes() else null }
-        }.getOrNull()
+    private fun startThumbs(url: String, growing: Boolean) {
+        clearThumbs()
+        thumbsUrl = url
+        thumbs.value = ScrubThumbs.forPlaylist(
+            context, scope, url, growing, isMetered(),
+            durationMs = { player.duration.coerceAtLeast(0) },
+            // The video goes first: don't share the connection until it has a head start.
+            ready = {
+                isPlaying.first { it }
+                while (player.isLoading && player.totalBufferedDuration < 20_000) delay(500)
+            },
+        )
     }
 
     private suspend fun awaitDuration(): Long {
@@ -1079,56 +1054,13 @@ class PlayerController(private val context: Context, private val store: Store) {
         return dur
     }
 
-    /** Starts fetching thumbnails for the VOD that just started. */
-    private fun startThumbs(url: String) {
-        thumbJob = scope.launch {
-            val dur = awaitDuration()
-            if (dur <= 0) return@launch
-            // The video goes first: don't share the connection until it's playing.
-            withTimeoutOrNull(10_000) { isPlaying.first { it } }
-            if (url.contains("/media/hls/")) {
-                val root = url.substringBefore("/media/hls/") + "/media/thumbnails/"
-                val query = url.substringAfter('?', "")
-                fun u(path: String) = root + path + (if (query.isEmpty()) "" else "?$query")
-                val count = ((dur / THUMB_INTERVAL_MS + SHEET_TILES - 1) / SHEET_TILES).toInt().coerceAtLeast(1)
-                val sheets = kotlinx.coroutines.coroutineScope {
-                    (0 until count).map { i -> async { fetchBytes(u("thumbnail-sheet-$i.webp")) } }.map { it.await() }
-                }
-                if (sheets.first() != null) {
-                    Log.i(tag, "Thumbnail sheets: ${sheets.count { it != null }}/$count")
-                    thumbSheets.value = ThumbSheets(sheets.takeWhile { it != null }.filterNotNull(), dur)
-                    return@launch
-                }
-                if (fetchBytes(u("thumb0.jpg"), head = true) != null) {
-                    val n = (dur / THUMB_INTERVAL_MS).toInt()
-                    val track = ThumbTrack(root + "thumb", query, step = (n / 100).coerceAtLeast(1))
-                    thumbTrack.value = track
-                    if (isMetered()) return@launch
-                    // Preload into the disk cache, decoded small (the preview box is 160x90 dp).
-                    val loader = coil3.SingletonImageLoader.get(context)
-                    for (i in 0 until n step track.step) {
-                        loader.enqueue(
-                            coil3.request.ImageRequest.Builder(context).data(track.url(i))
-                                .size(320, 180).memoryCachePolicy(coil3.request.CachePolicy.DISABLED).build()
-                        )
-                    }
-                    return@launch
-                }
-            }
-            Log.i(tag, "No thumbnails for this video")
-        }
-    }
-
-    private fun isMetered(): Boolean = runCatching {
-        (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).isActiveNetworkMetered
-    }.getOrDefault(true)
+    private fun isMetered(): Boolean = runCatching { connectivity.isActiveNetworkMetered }.getOrDefault(true)
 
     private var currentIsHls = true
 
     private fun clearThumbs() {
-        thumbJob?.cancel()
-        thumbSheets.value = null
-        thumbTrack.value = null
+        thumbs.value?.stop()
+        thumbs.value = null
         thumbsUrl = null
     }
 
@@ -1162,44 +1094,9 @@ private class BufferControl : DefaultLoadControl(
     1_000, 1_000, // to start
     3_000, 3_000, // to carry on after running out
     C.LENGTH_UNSET, true, true, // time over bytes
-    0, false, // nothing kept behind the current position
+    12_000, true, // kept behind the current position: the 10s back button doesn't download again
 ) {
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
         super.shouldContinueLoading(parameters) &&
             (parameters.playbackSpeed > 1f || parameters.bufferedDurationUs < 40_000_000)
-}
-
-/**
- * Wraps Media3's HLS playlist parser. While [strip] is true, media playlists lose their
- * "#EXT-X-ENDLIST" (and VOD type becomes EVENT), so a still-growing VOD is played as a growing
- * playlist: refreshed in the background, seekable from the start.
- */
-private class GrowingPlaylistParserFactory(private val strip: () -> Boolean) : HlsPlaylistParserFactory {
-    private val base = DefaultHlsPlaylistParserFactory()
-
-    override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> =
-        wrap(base.createPlaylistParser())
-
-    override fun createPlaylistParser(
-        multivariantPlaylist: HlsMultivariantPlaylist,
-        previousMediaPlaylist: HlsMediaPlaylist?,
-    ): ParsingLoadable.Parser<HlsPlaylist> =
-        wrap(base.createPlaylistParser(multivariantPlaylist, previousMediaPlaylist))
-
-    private fun wrap(parser: ParsingLoadable.Parser<HlsPlaylist>) = ParsingLoadable.Parser<HlsPlaylist> { uri, input ->
-        if (!strip()) {
-            parser.parse(uri, input)
-        } else {
-            val text = input.readBytes().toString(Charsets.UTF_8)
-            if (!text.contains("#EXTINF")) {
-                parser.parse(uri, text.byteInputStream())
-            } else {
-                val fixed = text.lineSequence()
-                    .filterNot { it.trim() == "#EXT-X-ENDLIST" }
-                    .map { if (it.trim().startsWith("#EXT-X-PLAYLIST-TYPE:VOD")) "#EXT-X-PLAYLIST-TYPE:EVENT" else it }
-                    .joinToString("\n")
-                parser.parse(uri, fixed.byteInputStream())
-            }
-        }
-    }
 }

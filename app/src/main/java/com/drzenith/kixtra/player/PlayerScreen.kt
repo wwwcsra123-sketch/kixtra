@@ -10,14 +10,12 @@ import android.content.res.Configuration
 import android.graphics.Typeface
 import android.os.Build
 import android.util.TypedValue
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.LayoutInflater
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.layout.ContentScale
-import coil3.compose.AsyncImage
 import android.widget.ImageButton
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.height
@@ -42,6 +40,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -73,6 +72,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -108,6 +108,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
@@ -212,7 +213,7 @@ fun PlayerScreen(actions: Actions) {
     val volume by pc.volume.collectAsState()
     val muted by pc.muted.collectAsState()
     var forceFullscreen by remember { mutableStateOf(false) }
-    var scrub by remember { mutableStateOf<ScrubInfo?>(null) }
+    val scrub = remember { mutableStateOf<ScrubInfo?>(null) }
     val fullscreen = (landscape && !wide) || forceFullscreen
     val notice by pc.notice.collectAsState()
     LaunchedEffect(notice) {
@@ -311,7 +312,7 @@ fun PlayerScreen(actions: Actions) {
     )
     val onScrub: (ScrubInfo?) -> Unit = { info ->
         if (seekable) {
-            scrub = info
+            scrub.value = info
         }
     }
 
@@ -326,7 +327,7 @@ fun PlayerScreen(actions: Actions) {
         }) {
             VideoBox(
                 pc.player, Modifier.fillMaxSize(), useController = true, fullscreen = fullscreen,
-                onFullscreen = ::setFullscreen, onControls = { controlsVisible = it; if (!it) volumeAnchor = null }, bar = bar, onScrub = onScrub,
+                onFullscreen = ::setFullscreen, onControls = { controlsVisible = it; if (!it) volumeAnchor = null }, bar = bar, onScrub = onScrub, onBarSeek = pc::seekFromBar,
                 // With chat beside the video, sit the picture against the chat (no black gap).
                 alignEnd = chat != null && ((fullscreen && chatInLandscape) || (!fullscreen && wide)),
             )
@@ -352,7 +353,7 @@ fun PlayerScreen(actions: Actions) {
                         .background(Color(0xCC000000)).padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
-            scrub?.let { info -> ScrubPreview(pc, info, pc.player.duration) }
+            ScrubPreview(pc, scrub)
             val c = chat
             if (fullscreen && overlayOn && c != null) {
                 OverlayChat(c, actions) { overlayOn = false }
@@ -465,56 +466,50 @@ private fun ChatResizeHandle(onDrag: (androidx.compose.ui.unit.Dp) -> Unit, onDr
     )
 }
 
-/** Thumbnail (when Kick has them) + timestamp that follows the scrub position along the seek bar. */
+/**
+ * Thumbnail (when Kick has them) + timestamp that follows the scrub position along the seek bar.
+ * [scrub] is read only here: it changes with every finger movement, and nothing else needs redoing.
+ */
 @Composable
-private fun ScrubPreview(pc: PlayerController, info: ScrubInfo, durationMs: Long) {
+private fun ScrubPreview(pc: PlayerController, scrub: State<ScrubInfo?>) {
+    val info = scrub.value ?: return
     val posMs = info.position
-    val track by pc.thumbTrack.collectAsState()
-    val sheets by pc.thumbSheets.collectAsState()
-    val thumbVersion by pc.thumbVersion.collectAsState()
+    val thumbs by pc.thumbs.collectAsState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val durationMs = pc.player.duration
         val frac = if (durationMs > 0) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
         val w = 160.dp
         val h = 90.dp
         val x = (maxWidth - w) * frac
-        val y = (maxHeight - h - 78.dp).coerceAtLeast(4.dp)
-        val t = track
-        val s = sheets
+        val t = thumbs
+        // Asked for even while there's nothing to show yet: this is what starts loading it.
+        val version = t?.version?.collectAsState()?.value ?: 0
+        val picture = remember(t, version, posMs / 60_000) { t?.at(posMs) }
+        val showBox = version > 0
         Column(
-            // No thumbnails: just the time, where it would sit under the picture.
-            Modifier.offset(x = x, y = if (s != null || t != null) y else y + h).width(w),
+            // Right above the seek bar, so neither it nor the buttons under it are covered.
+            Modifier.align(Alignment.BottomStart).padding(bottom = 74.dp).offset(x = x).width(w),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (s != null || t != null) Box(
+            if (showBox) Box(
                 Modifier.size(w, h).clip(RoundedCornerShape(6.dp)).background(Color.Black),
                 contentAlignment = Alignment.Center,
             ) {
-                if (s != null) {
-                    // A tile from Kick's thumbnail sheets.
-                    val tile = remember(thumbVersion, posMs / 60_000) { s.tileFor(posMs) }
-                    if (tile != null) {
-                        val (bmp, r) = tile
-                        val painter = remember(bmp, r) {
-                            BitmapPainter(bmp.asImageBitmap(), IntOffset(r.left, r.top), IntSize(r.width(), r.height()))
-                        }
-                        Image(painter, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    } else {
-                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
+                if (picture != null) {
+                    val painter = remember(picture) {
+                        val r = picture.area
+                        BitmapPainter(picture.bitmap.asImageBitmap(), IntOffset(r.left, r.top), IntSize(r.width(), r.height()))
                     }
-                } else if (t != null) {
-                    // Live: a per-minute JPEG, loaded on demand.
-                    AsyncImage(
-                        model = t.url(t.indexFor(posMs, durationMs)),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    Image(painter, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                } else {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
                 }
             }
-            Column(
+            Row(
                 Modifier.padding(top = 2.dp).background(Color(0xB3000000), RoundedCornerShape(4.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     if (info.snapped) "Resume" else hms(posMs),
@@ -527,6 +522,23 @@ private fun ScrubPreview(pc: PlayerController, info: ScrubInfo, durationMs: Long
                 }
             }
         }
+    }
+}
+
+/**
+ * The player as seen by the on-screen controls: letting go of the seek bar goes through [onSeek]
+ * instead of being a plain seek. (Media3 seeks before telling anyone the scrub is over.)
+ */
+private class BarPlayer(player: Player) : ForwardingPlayer(player) {
+    /** Set while the seek bar is being dragged. */
+    var onSeek: ((Long) -> Unit)? = null
+
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        onSeek?.invoke(positionMs) ?: super.seekTo(mediaItemIndex, positionMs)
+    }
+
+    override fun seekTo(positionMs: Long) {
+        onSeek?.invoke(positionMs) ?: super.seekTo(positionMs)
     }
 }
 
@@ -705,6 +717,8 @@ internal fun VideoBox(
     onControls: (Boolean) -> Unit,
     bar: BarSpec? = null,
     onScrub: ((ScrubInfo?) -> Unit)? = null,
+    /** Letting go of the seek bar: position, and how much time a pixel of the bar is. */
+    onBarSeek: (Long, Float) -> Unit = { position, _ -> player.seekTo(position) },
     textureView: Boolean = true,
     alignEnd: Boolean = false,
 ) {
@@ -712,6 +726,7 @@ internal fun VideoBox(
     val ctl by rememberUpdatedState(onControls)
     val barRef = rememberUpdatedState(bar)
     val scrubRef = rememberUpdatedState(onScrub)
+    val seekRef = rememberUpdatedState(onBarSeek)
     val withBar = bar != null
     // The screen may turn off once you pause (or the video ends), but not while it's buffering.
     var awake by remember(player) { mutableStateOf(wantsScreenOn(player)) }
@@ -734,7 +749,8 @@ internal fun VideoBox(
                 PlayerView(ctx)
             }
             view.apply {
-                this.player = player
+                val barPlayer = BarPlayer(player)
+                this.player = barPlayer
                 setShowNextButton(false)
                 setShowPreviousButton(false)
                 setShowSubtitleButton(false)
@@ -753,37 +769,36 @@ internal fun VideoBox(
                     val playerView = view
                     val bar = this
                     addListener(object : TimeBar.OnScrubListener {
-                        // Playback keeps going while you scrub; remember where it is.
-                        var current = 0L
-                        var currentAt = 0L
+                        // Playback keeps going while you scrub.
                         var snapped = false
+                        var markerAt = 0L
 
                         fun update(position: Long) {
-                            current = player.currentPosition
-                            currentAt = SystemClock.elapsedRealtime()
-                            // Releasing right on your current spot (within ~6dp) cancels the scrub.
+                            val current = player.currentPosition
                             val dur = player.duration
-                            val px = 6 * resources.displayMetrics.density
-                            val snapMs = if (dur > 0 && bar.width > 0) (dur * px / bar.width).toLong() else 0L
-                            snapped = snapMs > 0 && abs(position - current) <= snapMs
-                            playerView.setExtraAdGroupMarkers(longArrayOf(current), booleanArrayOf(false))
+                            val msPerPx = if (dur > 0 && bar.width > 0) dur.toFloat() / bar.width else 0f
+                            // Releasing right on your current spot (within ~6dp) cancels the scrub.
+                            snapped = abs(position - current) <= msPerPx * 6 * resources.displayMetrics.density
+                            barPlayer.onSeek = { to -> if (!snapped) seekRef.value(to, msPerPx) }
+                            // (Moving the marker redraws the controls: only when it would show.)
+                            if (abs(current - markerAt) > msPerPx) {
+                                markerAt = current
+                                playerView.setExtraAdGroupMarkers(longArrayOf(current), booleanArrayOf(false))
+                            }
                             scrubRef.value?.invoke(ScrubInfo(if (snapped) current else position, current, snapped))
                         }
 
-                        override fun onScrubStart(timeBar: TimeBar, position: Long) = update(position)
+                        override fun onScrubStart(timeBar: TimeBar, position: Long) {
+                            markerAt = Long.MIN_VALUE / 2
+                            update(position)
+                        }
 
                         override fun onScrubMove(timeBar: TimeBar, position: Long) = update(position)
 
                         override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
+                            // The controls' own listener comes first, so the seek has been made by now.
+                            barPlayer.onSeek = null
                             playerView.setExtraAdGroupMarkers(null, null)
-                            if (snapped && !canceled) {
-                                // The player already jumped to where you let go; put it back where it
-                                // would be now had you not scrubbed.
-                                val elapsed = SystemClock.elapsedRealtime() - currentAt
-                                val back = current + if (player.isPlaying) (elapsed * player.playbackParameters.speed).toLong() else 0L
-                                player.seekTo(back)
-                            }
-                            snapped = false
                             scrubRef.value?.invoke(null)
                         }
                     })
