@@ -139,7 +139,7 @@ fun HomeScreen(state: Screen.Home, actions: Actions) {
  * Fetches each followed channel; works out when offline ones were last live. That only changes
  * when a channel goes offline, so it's looked up once and then reused from [previous].
  */
-private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store, previous: List<Channel>?): List<Channel> = coroutineScope {
+private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store, previous: List<Channel>?, onChannel: (Channel) -> Unit = {}): List<Channel> = coroutineScope {
     val now = System.currentTimeMillis()
     val before = previous?.associateBy { it.slug.lowercase() } ?: emptyMap()
     list.map { f ->
@@ -151,13 +151,13 @@ private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store, prev
             }
             if (ch.live != null) {
                 store.saveLastLive(f.slug, now)
-                ch.copy(lastLiveMs = now)
+                ch.copy(lastLiveMs = now).also(onChannel)
             } else {
                 val prev = before[f.slug.lowercase()]
                 val known = prev?.takeIf { it.live == null }?.lastLiveMs
                 val fromApi = known ?: if (ch.id != 0L) KickApi.lastLive(ch.id) else null
                 fromApi?.let { store.saveLastLive(f.slug, it) }
-                ch.copy(lastLiveMs = listOfNotNull(fromApi, store.lastLive(f.slug)).maxOrNull())
+                ch.copy(lastLiveMs = listOfNotNull(fromApi, store.lastLive(f.slug)).maxOrNull()).also(onChannel)
             }
         }
     }.awaitAll()
@@ -169,7 +169,12 @@ private fun refreshFollows(state: Screen.Home, follows: List<FollowedChannel>, s
     state.follows.error = null
     scope.launch {
         try {
-            val channels = fetchFollows(follows, store, state.follows.data)
+            // First time: show each channel as it arrives instead of waiting for the slowest.
+            val first = state.followsLoadedAt == 0L
+            if (first) state.follows.data = null
+            val channels = fetchFollows(follows, store, state.follows.data) {
+                if (first) state.follows.data = (state.follows.data ?: emptyList()) + it
+            }
             state.follows.data = channels
             state.followsLoadedFor = follows
             state.followsLoadedAt = System.currentTimeMillis()
@@ -196,7 +201,7 @@ private fun splitFollows(state: Screen.Home, follows: List<FollowedChannel>): Pa
 
 /** Full-width grid item (headers, footers, messages). */
 fun LazyGridScope.full(key: String? = null, content: @Composable () -> Unit) =
-    item(key = key, span = { GridItemSpan(maxLineSpan) }) { content() }
+    item(key = key, span = { GridItemSpan(maxLineSpan) }, contentType = "full") { content() }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -221,7 +226,6 @@ private fun FollowingTab(state: Screen.Home, follows: List<FollowedChannel>, act
         modifier = Modifier.fillMaxSize(),
     ) {
     LazyVerticalGrid(GridCells.Adaptive(CARD_MIN_WIDTH), Modifier.fillMaxSize(), state = state.followsList) {
-        if (state.follows.data == null && state.follows.loading) full { LoadingBox() }
         if (live.isNotEmpty()) full("h_live") { SectionTitle("Live now") }
         items(live, key = { "live_" + it.slug }) { ch ->
             val l = ch.live!!
@@ -239,6 +243,8 @@ private fun FollowingTab(state: Screen.Home, follows: List<FollowedChannel>, act
             ).joinToString(" • ").ifBlank { null }
             ChannelRow(ch.avatar, ch.username, subtitle, false) { actions.openChannel(ch.slug) }
         }
+        // Still arriving (first load only).
+        if (state.followsLoadedAt == 0L && state.follows.loading) full { LoadingBox() }
     }
     }
 }

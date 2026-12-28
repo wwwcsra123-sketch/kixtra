@@ -18,12 +18,16 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.ParsingLoadable
 import android.graphics.Bitmap
 import com.drzenith.kixtra.net.Http
@@ -45,6 +49,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import com.drzenith.kixtra.chat.ChatSource
 import com.drzenith.kixtra.chat.LiveChat
 import com.drzenith.kixtra.chat.ReplayChat
@@ -100,18 +106,19 @@ class PlayerController(private val context: Context, private val store: Store) {
     private val tag = "PlayerController"
     private val scope = MainScope()
 
+    private val dataSources = DefaultDataSource.Factory(
+        context, OkHttpDataSource.Factory(Http.mediaClient).setUserAgent(Http.BROWSER_UA),
+    )
+
     val player: ExoPlayer = ExoPlayer.Builder(
         context,
         // If a decoder fails to start, try the next one the device has.
         DefaultRenderersFactory(context).setEnableDecoderFallback(true),
     )
-        // Time-based buffer (not capped by bytes) so high bitrates at 2-8x keep enough runway; 60s max keeps memory sane.
-        .setLoadControl(
-            DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30_000, 60_000, 2_000, 3_000)
-                .setPrioritizeTimeOverSizeThresholds(true)
-                .build()
-        )
+        .setLoadControl(BufferControl())
+        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSources))
+        // Keeps the CPU and Wi-Fi awake while playing with the screen off.
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
             true,
@@ -132,7 +139,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** Playing the stream's recording link (permanent: live and after the stream ends). */
     private var permanentLink = false
 
-    private val hlsFactory = HlsMediaSource.Factory(DefaultDataSource.Factory(context))
+    private val hlsFactory = HlsMediaSource.Factory(dataSources)
         .setPlaylistParserFactory(GrowingPlaylistParserFactory { stripEndList })
 
     /** Automatic speed change (catching up to live): don't save it as the user's speed. */
@@ -586,9 +593,10 @@ class PlayerController(private val context: Context, private val store: Store) {
         error.value = null
         ended.value = null
         loading.value = true
+        Http.warmUpVideoHost()
         resolveJob = scope.launch {
             try {
-                val ch = KickApi.channel(slug)
+                val ch = KickApi.channel(slug, expectLive = true)
                 ensureActive() // KickApi can swallow a cancellation; don't replace what was opened since
                 if (ch.live == null) {
                     error.value = "${ch.username} is offline"
@@ -700,6 +708,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         loadJob?.cancel()
         refreshJob?.cancel()
         loading.value = true
+        Http.warmUpVideoHost() // connects while Kick is asked for the link
         qualityAppliedForItem = false
         loadJob = scope.launch {
             try {
@@ -1043,6 +1052,8 @@ class PlayerController(private val context: Context, private val store: Store) {
         thumbJob = scope.launch {
             val dur = awaitDuration()
             if (dur <= 0) return@launch
+            // The video goes first: don't share the connection until it's playing.
+            withTimeoutOrNull(10_000) { isPlaying.first { it } }
             if (url.contains("/media/hls/")) {
                 val root = url.substringBefore("/media/hls/") + "/media/thumbnails/"
                 val query = url.substringAfter('?', "")
@@ -1106,6 +1117,25 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 }
 
+
+/**
+ * How much video to keep ready. Time-based (not capped by bytes) so high bitrates at 2-8x keep
+ * enough runway, 60s at most. At 1x, 40s is plenty: 1080p is ~1.1 MB per second, and it's all
+ * app memory.
+ */
+private class BufferControl : DefaultLoadControl(
+    DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+    30_000, 30_000, // keep at least (network, local files)
+    60_000, 60_000, // at most
+    1_000, 1_000, // to start
+    3_000, 3_000, // to carry on after running out
+    C.LENGTH_UNSET, true, true, // time over bytes
+    0, false, // nothing kept behind the current position
+) {
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
+        super.shouldContinueLoading(parameters) &&
+            (parameters.playbackSpeed > 1f || parameters.bufferedDurationUs < 40_000_000)
+}
 
 /**
  * Wraps Media3's HLS playlist parser. While [strip] is true, media playlists lose their

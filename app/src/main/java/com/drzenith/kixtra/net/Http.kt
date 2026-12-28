@@ -34,6 +34,24 @@ object Http {
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    /**
+     * For video: shares [client]'s connections (HTTP/2, so seeking doesn't drop and reopen them),
+     * but gives up on a dead connection sooner.
+     */
+    val mediaClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    /** Opens a connection to Kick's video host ahead of time; the result doesn't matter. */
+    fun warmUpVideoHost() {
+        val req = Request.Builder().url("https://stream.kick.com/").head().header("User-Agent", BROWSER_UA).build()
+        mediaClient.newCall(req).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) = response.close()
+        })
+    }
+
     private val webViewHosts: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     // Network and JSON parsing both run off the main thread (callers are often UI/player scopes).
@@ -51,6 +69,8 @@ object Http {
             val result = runCatching { okhttp(url, method, body) }
             val (code, text) = result.getOrElse { e ->
                 Log.w(TAG, "okhttp failed for $url: $e")
+                // Offline: the WebView can't do better, and would take a minute to say so.
+                if (e is java.net.UnknownHostException) throw ApiException(0, "No connection")
                 -1 to ""
             }
             if (code in 200..299 && looksJson(text)) return json.parseToJsonElement(text)

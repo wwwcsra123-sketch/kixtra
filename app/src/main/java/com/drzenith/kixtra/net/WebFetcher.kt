@@ -12,6 +12,10 @@ import android.webkit.WebViewClient
 import com.drzenith.kixtra.App
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -26,6 +30,8 @@ object WebFetcher {
     private var ready = CompletableDeferred<Unit>()
     /** kick.com itself didn't load (e.g. offline): requests can't work until it's loaded again. */
     private var failed = false
+    private val scope = MainScope()
+    private var releaseJob: Job? = null
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Pair<Int, String>>>()
 
     class Bridge {
@@ -75,6 +81,7 @@ object WebFetcher {
 
     private suspend fun ensureReady(): WebView {
         val wv = withContext(Dispatchers.Main) {
+            releaseJob?.cancel()
             val existing = webView
             if (existing != null && failed) {
                 failed = false
@@ -89,7 +96,25 @@ object WebFetcher {
         return wv
     }
 
-    suspend fun fetch(url: String, method: String, body: String?): Pair<Int, String> {
+    /** A loaded web page takes a lot of memory: drop it when it hasn't been needed for a while. */
+    private fun releaseWhenIdle() {
+        scope.launch {
+            releaseJob?.cancel()
+            releaseJob = launch {
+                delay(120_000) // longer than any request can take
+                webView?.destroy()
+                webView = null
+            }
+        }
+    }
+
+    suspend fun fetch(url: String, method: String, body: String?): Pair<Int, String> = try {
+        fetchInPage(url, method, body)
+    } finally {
+        releaseWhenIdle()
+    }
+
+    private suspend fun fetchInPage(url: String, method: String, body: String?): Pair<Int, String> {
         val wv = ensureReady()
         val id = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<Pair<Int, String>>()

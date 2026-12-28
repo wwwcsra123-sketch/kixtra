@@ -32,15 +32,22 @@ object KickApi {
      * Channel info from kick.com's channel endpoint (profile, chatroom, viewers, the plain live
      * stream). If it says live, the web API confirms it and gives the stream's id (which is also
      * its video's id); if the web API says the stream is over, it's treated as offline.
+     *
+     * [expectLive]: asks both at once, which opens a stream sooner (a wasted request if offline).
      */
-    suspend fun channel(slug: String): Channel {
+    suspend fun channel(slug: String, expectLive: Boolean = false): Channel = coroutineScope {
+        val early = if (expectLive) async { runCatching { liveStream(slug) } } else null
         val o = Http.getJson("https://kick.com/api/v2/channels/${enc(slug.lowercase())}").obj()
             ?: throw ApiException(0, "Bad channel response")
         val ch = parseChannel(o, slug)
-        val live = ch.live ?: return ch
-        val web = runCatching { liveStream(ch.slug) }
+        val live = ch.live
+        if (live == null) {
+            early?.cancel()
+            return@coroutineScope ch
+        }
+        val web = (early?.await() ?: runCatching { liveStream(ch.slug) })
             .onFailure { Log.w(TAG, "web livestream failed: $it") }
-        return web.fold(
+        web.fold(
             onSuccess = { s ->
                 if (s == null) ch.copy(live = null)
                 // The web API's thumbnail is the live picture (kick.com's channel one doesn't load).
