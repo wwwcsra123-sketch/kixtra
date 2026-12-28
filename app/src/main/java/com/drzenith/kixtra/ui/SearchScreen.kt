@@ -84,7 +84,11 @@ fun SearchScreen(state: Screen.Search, actions: Actions) {
                 placeholder = { Text("Search Kick") },
                 singleLine = true,
                 trailingIcon = if (state.query.isNotEmpty()) ({
-                    IconButton(onClick = { state.query = ""; state.results.data = null }) {
+                    IconButton(onClick = {
+                        jobHolder[0]?.cancel()
+                        state.query = ""
+                        state.results.data = null
+                    }) {
                         Icon(Icons.Filled.Clear, contentDescription = "Clear")
                     }
                 }) else null,

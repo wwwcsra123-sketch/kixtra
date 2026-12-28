@@ -171,7 +171,8 @@ class PlayerSheet {
         // Mount the mini player underneath, let it draw, then remove the full player on top.
         handoff = true
         awaitFirstFrame()
-        onCollapsed()
+        // Unless something new was opened meanwhile (which resets the position).
+        if (offset.value > 0f) onCollapsed()
         handoff = false
     }
 }

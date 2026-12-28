@@ -2,7 +2,11 @@ package com.drzenith.kixtra.net
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -32,6 +36,8 @@ object Http {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        // The default 5 per host makes long lists of channels and pictures queue up.
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 16 })
         .build()
 
     /**
@@ -67,6 +73,7 @@ object Http {
         val host = url.toHttpUrl().host
         if (host !in webViewHosts) {
             val result = runCatching { okhttp(url, method, body) }
+            currentCoroutineContext().ensureActive()
             val (code, text) = result.getOrElse { e ->
                 Log.w(TAG, "okhttp failed for $url: $e")
                 // Offline: the WebView can't do better, and would take a minute to say so.
@@ -87,7 +94,8 @@ object Http {
         throw ApiException(code, if (code == 404) "Not found" else "Kick request failed (HTTP $code)")
     }
 
-    private fun okhttp(url: String, method: String, body: String?): Pair<Int, String> {
+    /** Cancelling the coroutine drops the request, so an abandoned screen or search stops using the network. */
+    private suspend fun okhttp(url: String, method: String, body: String?): Pair<Int, String> {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", BROWSER_UA)
@@ -98,8 +106,15 @@ object Http {
         if (method == "POST") {
             builder.post((body ?: "{}").toRequestBody("application/json".toMediaType()))
         }
-        return client.newCall(builder.build()).execute().use { resp ->
-            resp.code to resp.body.string()
+        val call = client.newCall(builder.build())
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) = cont.resumeWithException(e)
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    cont.resumeWith(runCatching { response.use { it.code to it.body.string() } })
+                }
+            })
         }
     }
 }

@@ -43,6 +43,7 @@ fun CategoryScreen(state: Screen.CategoryPage, actions: Actions) {
                 state.streams.reset()
                 loadStreams(state, scope)
             }
+            LoadAhead(state.grid, state.streams) { loadStreams(state, scope) }
             val hide = actions.store.hideMature
             LazyVerticalGrid(GridCells.Adaptive(CARD_MIN_WIDTH), Modifier.fillMaxSize(), state = state.grid) {
                 items(state.streams.items.filter { !(hide && it.mature) }, key = { it.slug }) { s ->
@@ -55,6 +56,7 @@ fun CategoryScreen(state: Screen.CategoryPage, actions: Actions) {
                 state.clips.reset()
                 loadClips(state, scope)
             }
+            LoadAhead(state.grid, state.clips) { loadClips(state, scope) }
             LazyVerticalGrid(GridCells.Adaptive(CARD_MIN_WIDTH), Modifier.fillMaxSize(), state = state.grid) {
                 items(state.clips.items, key = { it.id }) { c ->
                     ClipCard(c, onClick = { actions.playClip(c) }, onChannel = { actions.openChannel(c.channelSlug) })

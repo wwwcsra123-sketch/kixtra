@@ -142,6 +142,8 @@ class PlayerController(private val context: Context, private val store: Store) {
     private val hlsFactory = HlsMediaSource.Factory(dataSources)
         .setPlaylistParserFactory(GrowingPlaylistParserFactory { stripEndList })
 
+    private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+
     /** Automatic speed change (catching up to live): don't save it as the user's speed. */
     private var autoSpeed = false
 
@@ -349,16 +351,43 @@ class PlayerController(private val context: Context, private val store: Store) {
             }
         })
         initLoops()
+        watchNetwork()
         scope.launch { current.collect { syncEvents(it) } }
     }
 
     private fun handleError(e: PlaybackException, p: Playable?) {
         // Signed playlist URLs expire: try once more with a fresh one.
-        if (p != null && System.currentTimeMillis() - lastRefreshAt > 20_000) {
+        if (p != null && isOnline() && System.currentTimeMillis() - lastRefreshAt > 20_000) {
             reload(keepPosition = true)
         } else {
-            error.value = "Playback error: ${e.errorCodeName}"
+            val offline = !isOnline() || e.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                e.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+            error.value = if (offline) "No connection" else "Playback error: ${e.errorCodeName}"
+            resumeWhenOnline = offline && player.playWhenReady
         }
+    }
+
+    /** Playback stopped because the connection dropped: carry on by itself once it's back. */
+    private var resumeWhenOnline = false
+
+    private fun isOnline(): Boolean = runCatching { connectivity.activeNetwork != null }.getOrDefault(true)
+
+    private fun watchNetwork() {
+        runCatching {
+            connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    scope.launch { onOnline() }
+                }
+            })
+        }
+    }
+
+    internal suspend fun onOnline() {
+        if (!resumeWhenOnline) return
+        delay(1_000) // let the new network settle
+        if (!resumeWhenOnline || error.value == null || current.value == null) return
+        resumeWhenOnline = false
+        reload(keepPosition = true)
     }
 
     // ---------- When the stream ends ----------
@@ -708,6 +737,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         loadJob?.cancel()
         refreshJob?.cancel()
         loading.value = true
+        resumeWhenOnline = false
         Http.warmUpVideoHost() // connects while Kick is asked for the link
         qualityAppliedForItem = false
         loadJob = scope.launch {
@@ -806,7 +836,8 @@ class PlayerController(private val context: Context, private val store: Store) {
             } catch (e: Exception) {
                 ensureActive()
                 Log.w(tag, "load failed", e)
-                error.value = e.message ?: "Couldn't load stream"
+                resumeWhenOnline = !isOnline()
+                error.value = if (resumeWhenOnline) "No connection" else e.message ?: "Couldn't load stream"
                 loading.value = false
             }
         }
@@ -950,6 +981,7 @@ class PlayerController(private val context: Context, private val store: Store) {
             applyVideoDisabled()
         } else {
             player.pause()
+            resumeWhenOnline = false
         }
     }
 

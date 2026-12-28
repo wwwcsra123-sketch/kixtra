@@ -111,6 +111,7 @@ fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
             if (state.channel.error != null) ErrorBox(state.channel.error ?: "") { loadChannel(state, scope) } else LoadingBox()
             return@Column
         }
+        if (state.tab == 1) LoadAhead(state.grid, state.clips) { loadClips(state, ch, scope) }
         LazyVerticalGrid(GridCells.Adaptive(360.dp), Modifier.fillMaxSize(), state = state.grid) {
             full("header") { Header(ch, follows.any { it.slug.equals(ch.slug, true) }, actions) }
             ch.live?.let { live ->

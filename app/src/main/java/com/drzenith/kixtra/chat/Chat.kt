@@ -7,12 +7,14 @@ import com.drzenith.kixtra.net.objects
 import com.drzenith.kixtra.net.s
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.time.Instant
 import java.time.LocalDateTime
@@ -167,6 +169,9 @@ class ReplayChat(
     private var job: Job? = null
     private var backfillJob: Job? = null
     private var lastRecentFetch = 0L
+    /** Set when [buffer] changes; with the position, tells whether there's anything to redraw. */
+    private var changed = true
+    private var shownPos = -1L
     private val bucketMs = 5_000L
     private val formatter = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
 
@@ -181,6 +186,7 @@ class ReplayChat(
                     if (last == null || bucket < last || bucket > last + 2) {
                         // Seek (or first load): start over and pull in earlier chat to fill the window.
                         buffer.clear()
+                        changed = true
                         fetched.clear()
                         backfillJob?.cancel()
                         backfillJob = launch { backfill(pos) }
@@ -201,6 +207,13 @@ class ReplayChat(
                         fetchAt((bucket + 1) * bucketMs)
                     }
                 }
+                // Paused and nothing new: leave the list alone.
+                if (pos == shownPos && !changed) {
+                    delay(400)
+                    continue
+                }
+                shownPos = pos
+                changed = false
                 buffer.values.removeAll { it.offsetMs < pos - 900_000 }
                 if (buffer.size > 800) {
                     val keep = buffer.values.sortedBy { it.offsetMs }.takeLast(600).map { it.id }.toHashSet()
@@ -236,7 +249,9 @@ class ReplayChat(
             return false
         }
         status.value = ""
-        list.mapNotNull(ChatMsg::parse).forEach { m ->
+        val parsed = withContext(Dispatchers.Default) { list.mapNotNull(ChatMsg::parse) }
+        changed = true
+        parsed.forEach { m ->
             val t = m.time ?: return@forEach
             val offset = t.toEpochMilli() - start.toEpochMilli()
             if (offset >= 0) buffer[m.id] = m.copy(offsetMs = offset)

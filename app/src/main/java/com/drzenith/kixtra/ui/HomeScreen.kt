@@ -144,6 +144,11 @@ private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store, prev
     val before = previous?.associateBy { it.slug.lowercase() } ?: emptyMap()
     list.map { f ->
         async {
+            // Offline last time: a tiny status check is enough unless it has gone live.
+            val was = before[f.slug.lowercase()]
+            if (was != null && was.id != 0L && was.live == null && was.lastLiveMs != null &&
+                runCatching { KickApi.liveStream(f.slug) == null }.getOrDefault(true)
+            ) return@async was
             val ch = runCatching { KickApi.channel(f.slug) }.getOrElse {
                 // Couldn't reach Kick: keep what we knew rather than showing it as offline.
                 before[f.slug.lowercase()]?.let { return@async it }
@@ -270,6 +275,7 @@ private fun LiveTab(state: Screen.Home, actions: Actions, scope: CoroutineScope)
         state.streams.reset()
         loadStreams(state, scope)
     }
+    LoadAhead(state.streamsGrid, state.streams) { loadStreams(state, scope) }
     val hide = actions.store.hideMature
     val liveFollows = remember(state.follows.data, follows) { splitFollows(state, follows).first }
     var pulled by remember { mutableStateOf(false) }
@@ -319,6 +325,7 @@ private fun loadCategories(state: Screen.Home, scope: CoroutineScope) {
 @Composable
 private fun CategoriesTab(state: Screen.Home, actions: Actions, scope: CoroutineScope) {
     LaunchedEffect(Unit) { if (state.categories.items.isEmpty()) loadCategories(state, scope) }
+    LoadAhead(state.categoriesGrid, state.categories) { loadCategories(state, scope) }
     LazyVerticalGrid(GridCells.Adaptive(110.dp), Modifier.fillMaxSize(), state = state.categoriesGrid) {
         items(state.categories.items, key = { it.slug }) { c ->
             CategoryCard(c) { actions.openCategory(c.slug, c.name, c.id) }
@@ -341,6 +348,7 @@ private fun ClipsTab(state: Screen.Home, actions: Actions, scope: CoroutineScope
         state.clips.reset()
         loadClips(state, scope)
     }
+    LoadAhead(state.clipsGrid, state.clips) { loadClips(state, scope) }
     LazyVerticalGrid(GridCells.Adaptive(CARD_MIN_WIDTH), Modifier.fillMaxSize(), state = state.clipsGrid) {
         items(state.clips.items, key = { it.id }) { c ->
             ClipCard(c, onClick = { actions.playClip(c) }, onChannel = { actions.openChannel(c.channelSlug) })

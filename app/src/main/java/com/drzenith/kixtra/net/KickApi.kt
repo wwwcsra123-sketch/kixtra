@@ -12,7 +12,10 @@ import com.drzenith.kixtra.data.StreamItem
 import com.drzenith.kixtra.data.Video
 import kotlinx.serialization.json.JsonObject
 import java.net.URLEncoder
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 
 /**
@@ -342,17 +345,44 @@ object KickApi {
 
     // ---------- Search ----------
 
+    /** Runs all [tasks]; after the first success the rest have [graceMs] left. Null = failed or too slow. */
+    internal suspend fun <T : Any> firstPlusGrace(tasks: List<suspend () -> T>, graceMs: Long): List<T?> = coroutineScope {
+        val results = java.util.concurrent.atomic.AtomicReferenceArray<T?>(tasks.size)
+        val first = CompletableDeferred<Unit>()
+        val all = launch {
+            tasks.forEachIndexed { i, task ->
+                launch {
+                    runCatching { task() }.onSuccess {
+                        results.set(i, it)
+                        first.complete(Unit)
+                    }
+                }
+            }
+        }
+        all.invokeOnCompletion { first.complete(Unit) }
+        first.await()
+        withTimeoutOrNull(graceMs) { all.join() }
+        all.cancel()
+        List(tasks.size) { results.get(it) }
+    }
+
     /**
      * Search. The "enriched" endpoint has viewer counts; the plain one sometimes finds more; the
-     * older kick.com search lists more categories. All three are queried together and merged.
+     * older kick.com search lists more categories. All three are queried together and merged; once
+     * one has answered, the others get a little longer rather than holding everything up.
      */
     suspend fun search(query: String): SearchResults = coroutineScope {
         val q = enc(query.trim())
-        val enriched = async { runCatching { Http.getJson("https://search.kick.com/api/v1/search/enriched?query=$q") }.getOrNull() }
-        val plain = async { runCatching { Http.getJson("https://search.kick.com/api/v1/search?query=$q") }.getOrNull() }
-        val legacy = async { runCatching { Http.getJson("https://kick.com/api/search?searched_word=$q") }.getOrNull() }
-        val sources = listOfNotNull(enriched.await(), plain.await())
-        val legacyData = legacy.await().obj()
+        val found = firstPlusGrace(
+            listOf(
+                "https://search.kick.com/api/v1/search/enriched?query=$q",
+                "https://search.kick.com/api/v1/search?query=$q",
+                "https://kick.com/api/search?searched_word=$q",
+            ).map { url -> suspend { Http.getJson(url) } },
+            graceMs = 2_000,
+        )
+        val sources = listOfNotNull(found[0], found[1])
+        val legacyData = found[2].obj()
         if (sources.isEmpty() && legacyData == null) throw ApiException(0, "Search failed")
 
         val channels = mutableListOf<ChannelHit>()

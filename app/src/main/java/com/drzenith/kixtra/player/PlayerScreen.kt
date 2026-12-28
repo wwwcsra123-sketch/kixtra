@@ -591,8 +591,9 @@ private fun OverlayChat(chat: ChatSource, actions: Actions, onClose: () -> Unit)
         var fx by remember { mutableFloatStateOf(store.overlayX) }
         var fy by remember { mutableFloatStateOf(store.overlayY) }
         var bg by remember { mutableIntStateOf(store.overlayBg) }
-        val ww = w.coerceIn(140.dp, maxW)
-        val hh = h.coerceIn(100.dp, maxH)
+        // (Split screen can leave less room than the minimum size.)
+        val ww = w.coerceIn(140.dp, maxW.coerceAtLeast(140.dp))
+        val hh = h.coerceIn(100.dp, maxH.coerceAtLeast(100.dp))
         val size by rememberUpdatedState(Pair(ww, hh))
         val bgColor = when (bg) {
             0 -> Color.Transparent
@@ -678,8 +679,8 @@ private fun OverlayChat(chat: ChatSource, actions: Actions, onClose: () -> Unit)
                             detectDragGestures(onDragEnd = { store.overlayW = w.value; store.overlayH = h.value }) { change, drag ->
                                 change.consume()
                                 touched()
-                                w = (w + drag.x.toDp()).coerceIn(140.dp, maxW)
-                                h = (h + drag.y.toDp()).coerceIn(100.dp, maxH)
+                                w = (w + drag.x.toDp()).coerceIn(140.dp, maxW.coerceAtLeast(140.dp))
+                                h = (h + drag.y.toDp()).coerceIn(100.dp, maxH.coerceAtLeast(100.dp))
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -690,6 +691,9 @@ private fun OverlayChat(chat: ChatSource, actions: Actions, onClose: () -> Unit)
         }
     }
 }
+
+private fun wantsScreenOn(p: Player): Boolean =
+    p.playWhenReady && (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING)
 
 @Composable
 internal fun VideoBox(
@@ -709,6 +713,17 @@ internal fun VideoBox(
     val barRef = rememberUpdatedState(bar)
     val scrubRef = rememberUpdatedState(onScrub)
     val withBar = bar != null
+    // The screen may turn off once you pause (or the video ends), but not while it's buffering.
+    var awake by remember(player) { mutableStateOf(wantsScreenOn(player)) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                awake = wantsScreenOn(player)
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -720,7 +735,6 @@ internal fun VideoBox(
             }
             view.apply {
                 this.player = player
-                keepScreenOn = true
                 setShowNextButton(false)
                 setShowPreviousButton(false)
                 setShowSubtitleButton(false)
@@ -827,6 +841,7 @@ internal fun VideoBox(
         },
         update = { v ->
             v.useController = useController
+            v.keepScreenOn = awake
             v.setFullscreenButtonState(fullscreen)
             // Letterbox placement: centered normally, against the right edge when chat is beside it.
             v.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)?.let { frame ->

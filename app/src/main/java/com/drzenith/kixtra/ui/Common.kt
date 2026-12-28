@@ -18,7 +18,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.drzenith.kixtra.data.Clip
@@ -478,6 +481,19 @@ fun <T> PagedFooter(paged: Paged<T>, emptyText: String, load: () -> Unit) {
         paged.loading -> LoadingBox()
         paged.end && paged.items.isEmpty() -> EmptyBox(emptyText)
         !paged.end -> LaunchedEffect(paged.items.size, paged.refreshing) { load() }
+    }
+}
+
+/** Fetches the next page shortly before you reach the end, so scrolling doesn't stop at a spinner. */
+@Composable
+fun <T> LoadAhead(grid: LazyGridState, paged: Paged<T>, load: () -> Unit) {
+    val current by rememberUpdatedState(load)
+    LaunchedEffect(grid, paged) {
+        snapshotFlow {
+            val info = grid.layoutInfo
+            paged.items.isNotEmpty() && paged.error == null && info.totalItemsCount > 0 &&
+                (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 8
+        }.collect { near -> if (near) current() }
     }
 }
 
